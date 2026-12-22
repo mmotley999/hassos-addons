@@ -4,7 +4,7 @@
 #
 #   This script allows for bridging between MQTT and X10.
 #
-#   It utilizes the 'heyu' command (https://www.heyu.org) for X10 control
+#   It utilizes the 'heyu' command (https://heyu.org) for X10 control
 #   and monitoring.
 #
 #   This was written and tested using a CM11a attached via a USB-to-Serial
@@ -13,8 +13,7 @@
 #   This does NOT support the USB devices like the SmartHome PowerLinc 1132B,
 #   or the X10 CM15A.
 #
-#   This only allows ON and OFF commands to X10 appliance modules (or lamp modules).
-#   Sorry, dimmer control is NOT supported.
+#   Supports ON, OFF, DIM <1-22>, and BRIGHT <1-22> commands.
 #
 # -------------------------------------------------------------------------------
 
@@ -53,7 +52,7 @@ rcvihc = ""
 # cmdtopic for commands.  Housecode is appended.
 # e.g. 'x10/cmd/A1' to command A1 device.
 #
-# Payload is either "ON" to turn on a unit, or "OFF" to turn it off
+# Payload is "ON", "OFF", "DIM <1-22>" (or "DIM:<1-22>"), or "BRIGHT <1-22>" (or "BRIGHT:<1-22>")
 #
 # Defaults to 'x10/cmd' if not defined
 #
@@ -87,22 +86,39 @@ else:
 # cmd is one of:
 #   ON - turn on housecode
 #   OFF - Turn off housecode
+#   DIM <1-22> / DIM:<1-22> - dim housecode by N steps
+#   BRIGHT <1-22> / BRIGHT:<1-22> - brighten housecode by N steps
 #
 #
 def execute(client, cmd, housecode):
-  # For the CM11, send command to heyu as-is (ON or OFF)
-  # For the CM17, we need to change it to FON or FOFF.
-  heyucmd = cmd
+  # For the CM11, send command to heyu as-is (ON, OFF, DIM, BRIGHT)
+  # For the CM17, we need to change it to FON, FOFF, FDIM, or FBRIGHT.
+  parts = re.split(r"[:\s]+", cmd.strip())
+  action = parts[0].lower()
+  level = parts[1] if len(parts) > 1 else None
+
+  heyucmd = action
   if cm17:
-    if cmd.lower() == "on":
+    if action == "on":
       heyucmd = "fon"
-    if cmd.lower() == "off":
+    elif action == "off":
       heyucmd = "foff"
-  result = subprocess.run(["heyu", heyucmd.lower(), housecode.lower()])
+    elif action == "dim":
+      heyucmd = "fdim"
+    elif action == "bright":
+      heyucmd = "fbright"
+
+  args = ["heyu", heyucmd, housecode.lower()]
+  if level is not None:
+    args.append(level)
+
+  result = subprocess.run(args)
   if result.returncode:
     print("Error running heyu, return code: "+str(result.returncode))
+
+  stat_payload = "OFF" if action == "off" else "ON"
   print("Device Status Update: "+stattopic+"/"+housecode.lower())
-  client.publish(stattopic+"/"+housecode.lower(),cmd.upper(),retain=True)
+  client.publish(stattopic+"/"+housecode.lower(), stat_payload, retain=True)
   return (result.returncode)
 
 #
@@ -178,7 +194,7 @@ def on_message(client, userdata, message):
   # Topics are cmdtopic/dev, e.g. 'x10/cmd/A1'
   # So the last part is the device we want to control
 
-  command = str(message.payload.decode('utf-8')).upper()
+  command = str(message.payload.decode('utf-8')).upper().strip()
   print("Received: "+message.topic+" "+command)
   topiclist = message.topic.split("/")
 
@@ -188,7 +204,8 @@ def on_message(client, userdata, message):
 
   # Check that everything is right
   hcpattern = re.compile("^[A-P][0-9]+$")
-  if command in ["ON", "OFF"] and hcpattern.match(hc):
+  dimpattern = re.compile(r"^(DIM|BRIGHT)[:\s]+([1-9]|1[0-9]|2[0-2])$")
+  if (command in ["ON", "OFF"] or dimpattern.match(command)) and hcpattern.match(hc):
     print("Sending X10 command to homecode "+hc)
     result = execute(client, command, hc)
   else:
@@ -246,3 +263,4 @@ for line in monitor():
     rcviaddr(str(addrsearch.group(1)))
   if funcsearch:
     rcvifunc(client,str(funcsearch.group(1)))
+
