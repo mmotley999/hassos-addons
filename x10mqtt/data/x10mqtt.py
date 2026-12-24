@@ -4,7 +4,7 @@
 #
 #   This script allows for bridging between MQTT and X10.
 #
-#   It utilizes the 'heyu' command (https://www.heyu.org) for X10 control
+#   It utilizes the 'heyu' command (https://heyu.org) for X10 control
 #   and monitoring.
 #
 #   This was written and tested using a CM11a attached via a USB-to-Serial
@@ -13,8 +13,7 @@
 #   This does NOT support the USB devices like the SmartHome PowerLinc 1132B,
 #   or the X10 CM15A.
 #
-#   This only allows ON and OFF commands to X10 appliance modules (or lamp modules).
-#   Sorry, dimmer control is NOT supported.
+#   Supports ON, OFF, DIM <1-22>, and BRIGHT <1-22> commands.
 #
 # -------------------------------------------------------------------------------
 
@@ -23,17 +22,24 @@ import paho.mqtt.client as mqtt
 import re
 import subprocess
 import os
+import threading
+import time
+from datetime import datetime
+
+def log(msg):
+  ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+  print(f"[{ts}] {msg}", flush=True)
 
 try:
   broker = os.environ['MQTTBROKER']
 except:
-  print("Must define MQTT Broker in configuration!")
+  log("Must define MQTT Broker in configuration!")
   exit(1)
   
 try:
   port = int(os.environ['MQTTPORT'])
 except:
-  print("Must define MQTT port in configuration!")
+  log("Must define MQTT port in configuration!")
   exit(1)
   
 try:
@@ -53,7 +59,7 @@ rcvihc = ""
 # cmdtopic for commands.  Housecode is appended.
 # e.g. 'x10/cmd/A1' to command A1 device.
 #
-# Payload is either "ON" to turn on a unit, or "OFF" to turn it off
+# Payload is "ON", "OFF", "DIM <1-22>" (or "DIM:<1-22>"), or "BRIGHT <1-22>" (or "BRIGHT:<1-22>")
 #
 # Defaults to 'x10/cmd' if not defined
 #
@@ -83,26 +89,74 @@ else:
   cm17 = False
 
 #
+# Lock to prevent concurrent heyu CLI calls colliding on the serial port
+#
+heyu_lock = threading.Lock()
+
+#
+# Periodic serial health check loop
+# Runs 'heyu info' every 60s and exits so Home Assistant Watchdog can restart
+# the add-on if the USB-to-Serial adapter becomes unresponsive.
+#
+def health_check_loop():
+  while True:
+    time.sleep(60)
+    with heyu_lock:
+      try:
+        res = subprocess.run(["heyu", "info"], capture_output=True, text=True, timeout=8)
+        if res.returncode != 0:
+          err = (res.stderr or res.stdout).strip()
+          log(f"Health check failed (rc={res.returncode}): {err} - exiting for Watchdog...")
+          os._exit(1)
+      except Exception as e:
+        log(f"Health check timed out/errored ({e}) - exiting for Watchdog...")
+        os._exit(1)
+
+#
 # Execute Heyu command
 # cmd is one of:
 #   ON - turn on housecode
 #   OFF - Turn off housecode
+#   DIM <1-22> / DIM:<1-22> - dim housecode by N steps
+#   BRIGHT <1-22> / BRIGHT:<1-22> - brighten housecode by N steps
 #
 #
 def execute(client, cmd, housecode):
-  # For the CM11, send command to heyu as-is (ON or OFF)
-  # For the CM17, we need to change it to FON or FOFF.
-  heyucmd = cmd
+  # For the CM11, send command to heyu as-is (ON, OFF, DIM, BRIGHT)
+  # For the CM17, we need to change it to FON, FOFF, FDIM, or FBRIGHT.
+  parts = re.split(r"[:\s]+", cmd.strip())
+  action = parts[0].lower()
+  level = parts[1] if len(parts) > 1 else None
+
+  heyucmd = action
   if cm17:
-    if cmd.lower() == "on":
+    if action == "on":
       heyucmd = "fon"
-    if cmd.lower() == "off":
+    elif action == "off":
       heyucmd = "foff"
-  result = subprocess.run(["heyu", heyucmd.lower(), housecode.lower()])
-  if result.returncode:
-    print("Error running heyu, return code: "+str(result.returncode))
-  print("Device Status Update: "+stattopic+"/"+housecode.lower())
-  client.publish(stattopic+"/"+housecode.lower(),cmd.upper(),retain=True)
+    elif action == "dim":
+      heyucmd = "fdim"
+    elif action == "bright":
+      heyucmd = "fbright"
+
+  args = ["heyu", heyucmd, housecode.lower()]
+  if level is not None:
+    args.append(level)
+
+  with heyu_lock:
+    try:
+      result = subprocess.run(args, timeout=12)
+    except subprocess.TimeoutExpired:
+      log("Heyu timed out! Exiting so Watchdog restarts add-on...")
+      os._exit(1)
+
+    if result.returncode:
+      log(f"Error running heyu (rc={result.returncode}) - exiting for Watchdog...")
+      os._exit(1)
+
+  stat_payload = "OFF" if action == "off" else "ON"
+  log(f"Device Status Update: {stattopic}/{housecode.lower()} -> {stat_payload}")
+  client.publish(stattopic+"/"+housecode.lower(), stat_payload, retain=True)
   return (result.returncode)
 
 #
@@ -118,8 +172,7 @@ def monitor():
         yield stdout_line
     popen.stdout.close()
     return_code = popen.wait()
-    if return_code:
-        raise subprocess.CalledProcessError(return_code, cmd)
+    log(f"heyu monitor exited with code: {return_code}")
 
 
 #
@@ -151,7 +204,7 @@ def rcviaddr(housecode):
 def rcvifunc(client,func):
   global rcvihc
   if rcvihc:
-   print("Remote status change, publishing stat update: "+stattopic+"/"+rcvihc.lower()+" is now "+func.upper())
+   log(f"Remote status change, publishing stat update: {stattopic}/{rcvihc.lower()} is now {func.upper()}")
    client.publish(stattopic+"/"+rcvihc.lower(),func.upper(), retain=True)
    rcvihc = ""
 
@@ -159,14 +212,14 @@ def rcvifunc(client,func):
 # Define MQTT Connect Callback
 #
 
-def on_connect (client, userdata, flags, rc):
+def on_connect(client, userdata, flags, reason_code, properties):
 
   # Set up MQTT subscription
-  if rc:
-    print("Error connecting to MQTT broker rc "+str(rc))
-
-  print("Connected to MQTT broker, result code "+str(rc))
-  client.subscribe(cmdtopic+"/+")
+  if reason_code.is_failure:
+    log(f"Error connecting to MQTT broker: {reason_code}")
+  else:
+    log(f"Connected to MQTT broker, result code: {reason_code}")
+    client.subscribe(cmdtopic+"/+")
 
 #
 # Callback for MQTT message received
@@ -178,8 +231,8 @@ def on_message(client, userdata, message):
   # Topics are cmdtopic/dev, e.g. 'x10/cmd/A1'
   # So the last part is the device we want to control
 
-  command = str(message.payload.decode('utf-8')).upper()
-  print("Received: "+message.topic+" "+command)
+  command = str(message.payload.decode('utf-8')).upper().strip()
+  log(f"Received: {message.topic} {command}")
   topiclist = message.topic.split("/")
 
   # Get the homecode and convert it to upper case
@@ -188,11 +241,12 @@ def on_message(client, userdata, message):
 
   # Check that everything is right
   hcpattern = re.compile("^[A-P][0-9]+$")
-  if command in ["ON", "OFF"] and hcpattern.match(hc):
-    print("Sending X10 command to homecode "+hc)
-    result = execute(client, command, hc)
+  dimpattern = re.compile(r"^(DIM|BRIGHT)[:\s]+([1-9]|1[0-9]|2[0-2])$")
+  if (command in ["ON", "OFF"] or dimpattern.match(command)) and hcpattern.match(hc):
+    log(f"Sending X10 command {command} to homecode {hc}")
+    execute(client, command, hc)
   else:
-    print("Invalid command or home code")
+    log("Invalid command or home code")
 
 # ---------------------------
 # Main program
@@ -201,8 +255,8 @@ def on_message(client, userdata, message):
 # MQTT connect
 
 
-print("Establishing MQTT to "+broker+" port "+str(port)+"...")
-client = mqtt.Client()
+log(f"Establishing MQTT to {broker} port {port}...")
+client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
 client.on_connect = on_connect
 client.on_message = on_message
 
@@ -210,22 +264,23 @@ client.on_message = on_message
 # If not, then configure the username and password
 
 if mqttuser and mqttpass:
-  print("(Using MQTT username "+mqttuser+")")
+  log(f"(Using MQTT username {mqttuser})")
   client.username_pw_set(mqttuser,mqttpass)
 
 try:
   client.connect(broker,port)
 except:
-  print("Connection failed. Make sure broker, port, and user is defined correctly")
+  log("Connection failed. Make sure broker, port, and user is defined correctly")
   exit(1)
 
 if cm17:
-  print("CM17 is in use")
+  log("CM17 is in use")
 
-# Start the MQTT loop
+# Start the MQTT loop and background serial health check
 
-print("Waiting for MQTT messages and monitoring for remote changes")
+log("Waiting for MQTT messages, monitoring for remote changes, and running 60s serial health checks")
 client.loop_start()
+threading.Thread(target=health_check_loop, daemon=True).start()
 
 # We run 'heyu monitor' in the background to monitor for any X10 changes outside of us (e.g. X10 remotes)
 # This way, we can send MQTT status changes if something does change.
@@ -246,3 +301,6 @@ for line in monitor():
     rcviaddr(str(addrsearch.group(1)))
   if funcsearch:
     rcvifunc(client,str(funcsearch.group(1)))
+
+log("Heyu monitor stopped (USB serial reset?). Exiting so Watchdog restarts add-on...")
+os._exit(1)
